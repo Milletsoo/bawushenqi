@@ -1,24 +1,28 @@
 /**
  * 扒舞神器 — 节拍检测模块
  *
- * 职责：从视频中提取音频，计算 BPM 和拍点时间序列，
+ * 职责：从视频中提取音频，计算 BPM 和均匀分布的拍点时间序列，
  *       以八拍为单位展示结果，并在视频下方渲染对齐的节拍时间轴。
+ *       时间轴上的指针可拖动，同时控制视频和节拍两条轴线。
  *
- * 算法说明：
- *   1. 用浏览器内置的音频解码器从视频文件中提取音频波形
- *   2. 计算"能量变化曲线"（onset detection function）
- *   3. 自相关 → BPM，然后在能量曲线上追踪每个拍点
- *   4. 按每 8 拍分组，以舞蹈计数方式展示
+ * 算法改进（v0.2）：
+ *   之前的问题是每个拍点独立吸附局部峰值，误差累积 → 间距不均。
+ *   现在改用"网格法"：先确定 BPM，然后尝试所有可能的相位偏移，
+ *   选能量总分最高的那个，之后所有拍点固定间距均匀排列
+ *   （仅在 ±15% 范围内微调，且不影响后续拍点位置）。
  */
 
 const BeatDetector = (() => {
   // ---- 内部状态 ----
   let bpm = null;
-  let beats = [];            // 拍点时间数组（秒）
-  let eightGroups = [];      // 八拍分组 [{groupNum, startBeat, beats[]}]
-  let remainderBeats = 0;   // 不足八拍的余数
+  let beats = [];            // 拍点时间数组（秒）— 均匀分布
+  let eightGroups = [];
+  let remainderBeats = 0;
   let audioBuffer = null;
   let sampleRate = 44100;
+
+  // ---- 拖拽状态 ----
+  let isDragging = false;
 
   // ---- DOM 引用 ----
   let $btnAnalyze, $beatResult, $beatTimeline, $beatTimelineInner, $beatPlayhead;
@@ -33,9 +37,58 @@ const BeatDetector = (() => {
     if ($btnAnalyze) {
       $btnAnalyze.addEventListener('click', () => analyze());
     }
+
+    // ---- 节拍时间轴交互：点击跳转 + 拖拽指针 ----
+    if ($beatTimelineInner) {
+      // 点击时间轴任意位置 → 视频跳转
+      $beatTimelineInner.addEventListener('click', (e) => {
+        if (isDragging) return; // 拖拽中不触发点击
+        seekFromEvent(e);
+      });
+
+      // 拖拽指针
+      if ($beatPlayhead) {
+        $beatPlayhead.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          isDragging = true;
+          $beatPlayhead.style.transition = 'none'; // 拖拽时关掉平滑动画
+          document.body.style.cursor = 'ew-resize';
+        });
+      }
+    }
+
+    // 全局 mousemove / mouseup（拖拽时即使在元素外也能响应）
+    document.addEventListener('mousemove', (e) => {
+      if (!isDragging) return;
+      seekFromEvent(e);
+    });
+
+    document.addEventListener('mouseup', () => {
+      if (!isDragging) return;
+      isDragging = false;
+      document.body.style.cursor = '';
+      if ($beatPlayhead) {
+        $beatPlayhead.style.transition = 'left 0.15s linear';
+      }
+    });
   }
 
-  /** 切换视频后重置 */
+  /** 根据鼠标事件计算时间位置并 seek 视频 */
+  function seekFromEvent(e) {
+    const video = Player.getVideo();
+    if (!video || !video.duration || !$beatTimelineInner) return;
+
+    const rect = $beatTimelineInner.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const percent = Math.max(0, Math.min(1, x / rect.width));
+    const targetTime = percent * video.duration;
+
+    video.currentTime = targetTime;
+    updatePlayhead();
+  }
+
+  // ==================== 视频切换 ====================
+
   let currentVideoFile = null;
   function setVideoFile(file) {
     currentVideoFile = file;
@@ -72,12 +125,11 @@ const BeatDetector = (() => {
       const channelData = audioBuffer.getChannelData(0);
       const onsetEnv = computeOnsetEnvelope(channelData, sampleRate);
       bpm = estimateBPM(onsetEnv, sampleRate);
-      beats = findBeats(onsetEnv, bpm, sampleRate);
 
-      // 八拍分组
+      // ★ 网格法：均匀节拍
+      beats = findBeatsGrid(onsetEnv, bpm, sampleRate);
+
       computeEightGroups();
-
-      // 渲染
       renderResult();
       drawBeatTicks();
     } catch (err) {
@@ -99,8 +151,8 @@ const BeatDetector = (() => {
     for (let g = 0; g < groupCount; g++) {
       const startIdx = g * 8;
       eightGroups.push({
-        groupNum: g + 1,            // 第几个八拍（1-based）
-        startBeat: g + 1,           // 舞蹈计数前缀（如"3"表示"3-2-3-4-5-6-7-8"）
+        groupNum: g + 1,
+        startBeat: g + 1,
         beats: beats.slice(startIdx, startIdx + 8),
         startTime: beats[startIdx],
         endTime: beats[startIdx + 7],
@@ -110,10 +162,8 @@ const BeatDetector = (() => {
 
   // ==================== 渲染 ====================
 
-  /** 显示分析结果（八拍计数 + BPM） */
   function renderResult() {
     let text = '';
-
     if (eightGroups.length > 0) {
       text += `<span class="beat-eight-count">${eightGroups.length} 个八拍</span>`;
     }
@@ -122,11 +172,9 @@ const BeatDetector = (() => {
     }
     text += `<span class="beat-bpm">BPM ${bpm}</span>`;
     text += `<span style="color:var(--text-muted);font-size:12px;">共 ${beats.length} 拍</span>`;
-
     $beatResult.innerHTML = text;
   }
 
-  /** 画节拍时间轴上的拍点标记 */
   function drawBeatTicks() {
     const video = Player.getVideo();
     if (!video || !video.duration) return;
@@ -134,13 +182,11 @@ const BeatDetector = (() => {
     const duration = video.duration;
     const inner = $beatTimelineInner;
 
-    // 清除旧标记（保留 playhead）
     inner.querySelectorAll('.beat-tick').forEach(el => el.remove());
 
-    // 为每个拍点画竖线
     beats.forEach((t, i) => {
       const leftPercent = (t / duration) * 100;
-      const positionIn8 = (i % 8) + 1; // 1-8
+      const positionIn8 = (i % 8) + 1;
 
       const tick = document.createElement('div');
       tick.className = `beat-tick beat-${positionIn8}`;
@@ -149,28 +195,110 @@ const BeatDetector = (() => {
       inner.appendChild(tick);
     });
 
-    // 显示时间轴
     $beatTimelineInner.style.display = 'block';
-
-    // 初始定位 playhead
     updatePlayhead();
   }
 
-  /**
-   * 更新播放指针位置（由 Player 的 timeupdate 事件触发）
-   * 使白色竖线跟随视频播放进度移动
-   */
+  /** 同步播放指针 */
   function updatePlayhead() {
     if (!$beatPlayhead || !$beatTimelineInner || $beatTimelineInner.style.display === 'none') return;
-
+    if (isDragging) return; // 拖拽中不覆盖位置
     const video = Player.getVideo();
     if (!video || !video.duration) return;
-
     const percent = (video.currentTime / video.duration) * 100;
     $beatPlayhead.style.left = percent + '%';
   }
 
-  // ==================== 音频分析算法 ====================
+  // ==================== 核心算法：网格法找拍 ====================
+
+  /**
+   * ★ 网格法节拍追踪
+   *
+   * 原理：
+   *   1. 算出每拍的帧间隔（从 BPM 反推）
+   *   2. 在一个拍子周期内，逐个尝试"起始偏移"（0, 1, 2, ... periodFrames）
+   *   3. 每个偏移：把网格铺满整个音频，累加所有网格点上的能量
+   *   4. 选能量总和最高的偏移作为"最佳相位"
+   *   5. 从最佳相位开始，按固定间隔输出拍点
+   *   6. 每个拍点在 ±15% 范围内微调到局部峰值（但不影响后续拍点）
+   *
+   * 这样保证了：所有拍点间距 = 一个拍子周期（均匀的），
+   * 同时每个拍点又能稍微贴近实际的鼓点位置。
+   */
+  function findBeatsGrid(onsetEnv, bpm, sr) {
+    const hopSize = 512;
+    const frameTime = hopSize / sr;
+    const periodFrames = (60 / bpm) / frameTime; // 每拍对应多少帧
+
+    if (periodFrames < 2) return []; // 安全保护
+
+    // 步骤1：遍历所有可能的相位偏移，找到最佳的那个
+    const maxPhase = Math.floor(periodFrames);
+    let bestPhase = 0;
+    let bestScore = -Infinity;
+
+    for (let phase = 0; phase < maxPhase; phase++) {
+      let score = 0;
+      let count = 0;
+      for (let pos = phase; pos < onsetEnv.length; pos += periodFrames) {
+        const idx = Math.floor(pos);
+        if (idx < onsetEnv.length) {
+          score += onsetEnv[idx];
+          count++;
+        }
+      }
+      // 用平均分（避免拍数不同影响比较）
+      const avgScore = count > 0 ? score / count : 0;
+      if (avgScore > bestScore) {
+        bestScore = avgScore;
+        bestPhase = phase;
+      }
+    }
+
+    // 步骤2：从最佳相位开始，按固定间隔生成拍点
+    const beatFrames = [];
+    for (let pos = bestPhase; pos < onsetEnv.length; pos += periodFrames) {
+      // 微小局部精调（±15% 范围内找局部最高能量点）
+      const refined = refineLocal(onsetEnv, pos, periodFrames);
+      beatFrames.push(refined);
+    }
+
+    // 步骤3：帧索引 → 秒
+    const beatTimes = beatFrames.map(idx => idx * frameTime);
+
+    // 步骤4：去极端近的重复
+    const deduped = [beatTimes[0]];
+    for (let i = 1; i < beatTimes.length; i++) {
+      if (beatTimes[i] - deduped[deduped.length - 1] > 0.12) {
+        deduped.push(beatTimes[i]);
+      }
+    }
+
+    return deduped;
+  }
+
+  /**
+   * 在目标位置 ±15% 范围内找局部能量峰值
+   * 注意：返回的索引不会用于计算下一个拍点——所以微调不会累积误差
+   */
+  function refineLocal(onsetEnv, targetIdx, periodFrames) {
+    const radius = Math.floor(periodFrames * 0.15);
+    const start = Math.max(0, Math.floor(targetIdx - radius));
+    const end = Math.min(onsetEnv.length - 1, Math.ceil(targetIdx + radius));
+
+    let bestIdx = Math.floor(targetIdx);
+    let bestVal = onsetEnv[bestIdx] || 0;
+
+    for (let i = start; i <= end; i++) {
+      if (onsetEnv[i] > bestVal) {
+        bestVal = onsetEnv[i];
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  // ==================== 基础工具函数 ====================
 
   function readFileAsArrayBuffer(file) {
     return new Promise((resolve, reject) => {
@@ -223,61 +351,12 @@ const BeatDetector = (() => {
     let bestIdx = 0;
     let bestVal = -Infinity;
     for (let i = 0; i < correlation.length; i++) {
-      if (correlation[i] > bestVal) {
-        bestVal = correlation[i];
-        bestIdx = i;
-      }
+      if (correlation[i] > bestVal) { bestVal = correlation[i]; bestIdx = i; }
     }
 
     const bestLag = minLag + bestIdx;
     const beatPeriodSec = bestLag * frameTime;
     return Math.round(60 / beatPeriodSec);
-  }
-
-  function findBeats(onsetEnv, bpm, sr) {
-    const hopSize = 512;
-    const frameTime = hopSize / sr;
-    const beatPeriodFrames = (60 / bpm) / frameTime;
-
-    let seedIdx = 0;
-    let seedVal = -Infinity;
-    for (let i = 0; i < onsetEnv.length; i++) {
-      if (onsetEnv[i] > seedVal) { seedVal = onsetEnv[i]; seedIdx = i; }
-    }
-
-    const beatIdxs = [];
-    let currentIdx = seedIdx;
-    while (currentIdx < onsetEnv.length) {
-      beatIdxs.push(currentIdx);
-      currentIdx = refineBeat(onsetEnv, currentIdx + beatPeriodFrames, beatPeriodFrames);
-    }
-    currentIdx = seedIdx - beatPeriodFrames;
-    while (currentIdx > 0) {
-      beatIdxs.push(currentIdx);
-      currentIdx = refineBeat(onsetEnv, currentIdx - beatPeriodFrames, beatPeriodFrames);
-    }
-
-    beatIdxs.sort((a, b) => a - b);
-    const beatTimes = beatIdxs.map(idx => idx * frameTime);
-    const deduped = [beatTimes[0]];
-    for (let i = 1; i < beatTimes.length; i++) {
-      if (beatTimes[i] - deduped[deduped.length - 1] > 0.15) {
-        deduped.push(beatTimes[i]);
-      }
-    }
-    return deduped;
-  }
-
-  function refineBeat(onsetEnv, targetIdx, beatPeriodFrames) {
-    const searchRadius = Math.floor(beatPeriodFrames * 0.25);
-    const start = Math.max(0, Math.floor(targetIdx - searchRadius));
-    const end = Math.min(onsetEnv.length - 1, Math.ceil(targetIdx + searchRadius));
-    let bestIdx = start;
-    let bestVal = -Infinity;
-    for (let i = start; i <= end; i++) {
-      if (onsetEnv[i] > bestVal) { bestVal = onsetEnv[i]; bestIdx = i; }
-    }
-    return bestIdx !== Math.floor(targetIdx) ? bestIdx : Math.floor(targetIdx + beatPeriodFrames * 0.9);
   }
 
   // ---- 公开 API ----

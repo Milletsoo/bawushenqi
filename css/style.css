@@ -244,6 +244,7 @@ body {
   position: relative;
   height: 40px;
   margin: 0 12px;
+  cursor: pointer;  /* 可点击跳转 */
   /* 拍点标记容器 */
 }
 /* 拍点竖线 */
@@ -271,18 +272,27 @@ body {
 .beat-tick.beat-7 { height: 14px; top: 13px; }
 .beat-tick.beat-8 { height: 14px; top: 13px; }
 
-/* 播放指针（白色竖线，随视频播放移动） */
+/* 播放指针（白色竖线，可拖动，同时控制视频+节拍两条轴线） */
 .beat-playhead {
   position: absolute;
   top: 0;
   left: -10px;  /* 初始隐藏 */
-  width: 2px;
+  width: 3px;
   height: 100%;
   background: #fff;
   z-index: 10;
-  pointer-events: none;
-  box-shadow: 0 0 6px rgba(255,255,255,0.5);
-  transition: left 0.15s linear;  /* 平滑跟随 */
+  cursor: ew-resize;  /* 可拖拽 */
+  box-shadow: 0 0 8px rgba(255,255,255,0.6);
+  transition: left 0.15s linear;
+}
+/* 加宽点击热区（视觉上还是一根线，但鼠标附近 8px 都能点到） */
+.beat-playhead::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -4px;
+  width: 11px;
+  height: 100%;
 }
 
 /* 底栏：节拍信息 + 分析按钮 */
