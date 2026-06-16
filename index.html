@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>扒舞神器</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="app-container">
+
+  <!-- ===== 头部 ===== -->
+  <header class="app-header">
+    <h1>🕺 扒舞神器</h1>
+    <p class="subtitle">上传视频，按节拍拆解舞蹈动作</p>
+  </header>
+
+  <!-- ===== 上传区域 ===== -->
+  <section class="upload-section">
+    <div class="upload-area" id="uploadArea">
+      <div class="upload-icon">📁</div>
+      <p class="upload-text">点击选择视频文件</p>
+      <p class="upload-hint">支持 mp4 / webm / mov / avi / mkv 格式</p>
+      <input type="file" id="fileInput" accept="video/*">
+    </div>
+  </section>
+
+  <!-- ===== 播放器区域（初始隐藏） ===== -->
+  <section class="player-section" id="playerSection">
+    <div class="video-wrapper" id="videoWrapper">
+      <!-- video 元素由 Player 模块动态创建 -->
+    </div>
+
+    <!-- 节拍时间轴（紧贴视频下方，与进度条对齐同一时间轴） -->
+    <div class="beat-timeline" id="beatTimeline">
+      <div class="beat-timeline-inner" id="beatTimelineInner" style="display:none;">
+        <!-- 拍点标记由 JS 动态填充 -->
+        <div class="beat-playhead" id="beatPlayhead"></div>
+      </div>
+      <div class="beat-timeline-foot">
+        <div class="beat-result" id="beatResult"></div>
+        <button class="beat-analyze-btn" id="btnAnalyze">🎵 分析节拍</button>
+      </div>
+    </div>
+
+    <!-- 文件信息栏 -->
+    <div class="video-info" id="videoInfo" style="display:none;">
+      <span class="video-name" id="videoName">—</span>
+      <span class="video-duration" id="videoDuration">--:--</span>
+    </div>
+
+    <!-- 变速控制栏 -->
+    <div class="speed-controls" id="speedControls">
+      <span class="speed-label">倍速</span>
+      <button class="speed-btn" data-rate="0.5">0.5x</button>
+      <button class="speed-btn" data-rate="0.6">0.6x</button>
+      <button class="speed-btn" data-rate="0.7">0.7x</button>
+      <button class="speed-btn" data-rate="0.8">0.8x</button>
+      <button class="speed-btn" data-rate="0.9">0.9x</button>
+      <button class="speed-btn active" data-rate="1.0">1.0x</button>
+      <button class="speed-btn" data-rate="1.1">1.1x</button>
+      <button class="speed-btn" data-rate="1.2">1.2x</button>
+    </div>
+
+    <!-- AB 循环控制栏 -->
+    <div class="ab-controls" id="abControls">
+      <span class="ab-label">AB循环</span>
+      <button class="ab-btn" id="btnSetA">设 A 点</button>
+      <span class="ab-time" id="timeA">--:--</span>
+      <span class="ab-sep">→</span>
+      <button class="ab-btn" id="btnSetB">设 B 点</button>
+      <span class="ab-time" id="timeB">--:--</span>
+      <button class="ab-btn ab-btn-clear" id="btnClearAB">清除 AB</button>
+      <span class="ab-status" id="abStatus"></span>
+    </div>
+  </section>
+
+</div>
+
+<!-- ===== JS 脚本 ===== -->
+<script src="js/player.js"></script>
+<script src="js/beatDetector.js"></script>
+<script src="js/app.js"></script>
+
+</body>
+</html>
