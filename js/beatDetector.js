@@ -1,31 +1,32 @@
 /**
- * 扒舞神器 — 节拍检测模块
+ * 扒舞神器 — 节拍检测模块 v0.3
  *
- * 职责：从视频中提取音频，计算 BPM 和均匀分布的拍点时间序列，
- *       以八拍为单位展示结果，并在视频下方渲染对齐的节拍时间轴。
- *       时间轴上的指针可拖动，同时控制视频和节拍两条轴线。
- *
- * 算法改进（v0.2）：
- *   之前的问题是每个拍点独立吸附局部峰值，误差累积 → 间距不均。
- *   现在改用"网格法"：先确定 BPM，然后尝试所有可能的相位偏移，
- *   选能量总分最高的那个，之后所有拍点固定间距均匀排列
- *   （仅在 ±15% 范围内微调，且不影响后续拍点位置）。
+ * 新增：
+ *   - 自动检测第1拍（downbeat）：分析每个8拍位置的能量强弱，最高能的=第1拍
+ *   - 手动校准第1拍：点击模式按钮后点任意拍点重设第1拍
+ *   - 起止动作标记：标记舞蹈第一个动作从哪拍进、最后一个动作到哪拍结束
  */
 
 const BeatDetector = (() => {
   // ---- 内部状态 ----
   let bpm = null;
-  let beats = [];            // 拍点时间数组（秒）— 均匀分布
+  let beats = [];              // 拍点时间数组（秒）
+  let onsetEnvelope = null;    // ★ 保存能量曲线供 downbeat 检测
+  let downbeatOffset = 0;      // 0-7：第1拍在8拍周期中的偏移
   let eightGroups = [];
   let remainderBeats = 0;
-  let audioBuffer = null;
-  let sampleRate = 44100;
 
-  // ---- 拖拽状态 ----
+  // 动作标记
+  let moveStartBeatIdx = null; // 起始动作对应的拍点索引
+  let moveEndBeatIdx = null;   // 结束动作对应的拍点索引
+
+  // 交互模式
+  let clickMode = null;        // 'calibrate' | 'markStart' | 'markEnd' | null
   let isDragging = false;
 
   // ---- DOM 引用 ----
   let $btnAnalyze, $beatResult, $beatTimeline, $beatTimelineInner, $beatPlayhead;
+  let $btnCalibrate, $btnMarkStart, $btnMarkEnd, $btnClearMoves, $moveInfo;
 
   function init(elements) {
     $btnAnalyze         = elements.btnAnalyze;
@@ -34,30 +35,65 @@ const BeatDetector = (() => {
     $beatTimelineInner  = elements.beatTimelineInner;
     $beatPlayhead       = elements.beatPlayhead;
 
+    // 动作标记按钮
+    $btnCalibrate = elements.btnCalibrate;
+    $btnMarkStart = elements.btnMarkStart;
+    $btnMarkEnd   = elements.btnMarkEnd;
+    $btnClearMoves = elements.btnClearMoves;
+    $moveInfo     = elements.moveInfo;
+
     if ($btnAnalyze) {
       $btnAnalyze.addEventListener('click', () => analyze());
     }
 
-    // ---- 节拍时间轴交互：点击跳转 + 拖拽指针 ----
+    // ---- 模式按钮 ----
+    if ($btnCalibrate) {
+      $btnCalibrate.addEventListener('click', () => toggleMode('calibrate'));
+    }
+    if ($btnMarkStart) {
+      $btnMarkStart.addEventListener('click', () => toggleMode('markStart'));
+    }
+    if ($btnMarkEnd) {
+      $btnMarkEnd.addEventListener('click', () => toggleMode('markEnd'));
+    }
+    if ($btnClearMoves) {
+      $btnClearMoves.addEventListener('click', () => clearMoves());
+    }
+
+    // ---- 节拍时间轴交互 ----
     if ($beatTimelineInner) {
-      // 点击时间轴任意位置 → 视频跳转
       $beatTimelineInner.addEventListener('click', (e) => {
-        if (isDragging) return; // 拖拽中不触发点击
+        if (isDragging) return;
+
+        // 检查是否点击了拍点标记
+        const tick = e.target.closest('.beat-tick');
+        if (tick && clickMode) {
+          // 模式激活 → 执行模式动作
+          const beatIdx = parseInt(tick.dataset.beatIdx);
+          executeModeAction(beatIdx);
+          return;
+        }
+
+        if (clickMode) {
+          // 点击空白 → 取消模式
+          exitMode();
+          return;
+        }
+
+        // 普通模式 → 跳转
         seekFromEvent(e);
       });
 
-      // 拖拽指针
       if ($beatPlayhead) {
         $beatPlayhead.addEventListener('mousedown', (e) => {
           e.preventDefault();
           isDragging = true;
-          $beatPlayhead.style.transition = 'none'; // 拖拽时关掉平滑动画
+          $beatPlayhead.style.transition = 'none';
           document.body.style.cursor = 'ew-resize';
         });
       }
     }
 
-    // 全局 mousemove / mouseup（拖拽时即使在元素外也能响应）
     document.addEventListener('mousemove', (e) => {
       if (!isDragging) return;
       seekFromEvent(e);
@@ -73,37 +109,278 @@ const BeatDetector = (() => {
     });
   }
 
-  /** 根据鼠标事件计算时间位置并 seek 视频 */
-  function seekFromEvent(e) {
+  // ==================== 模式管理 ====================
+
+  function toggleMode(mode) {
+    if (clickMode === mode) {
+      exitMode();
+      return;
+    }
+    exitMode();
+    clickMode = mode;
+
+    // 高亮对应按钮
+    [$btnCalibrate, $btnMarkStart, $btnMarkEnd].forEach(b => {
+      if (b) b.classList.remove('active');
+    });
+
+    if (mode === 'calibrate' && $btnCalibrate) $btnCalibrate.classList.add('active');
+    if (mode === 'markStart' && $btnMarkStart) $btnMarkStart.classList.add('active');
+    if (mode === 'markEnd' && $btnMarkEnd)     $btnMarkEnd.classList.add('active');
+
+    // 给拍点加可点击光标
+    if ($beatTimelineInner) {
+      $beatTimelineInner.classList.add('mode-active');
+    }
+  }
+
+  function exitMode() {
+    clickMode = null;
+    [$btnCalibrate, $btnMarkStart, $btnMarkEnd].forEach(b => {
+      if (b) b.classList.remove('active');
+    });
+    if ($beatTimelineInner) {
+      $beatTimelineInner.classList.remove('mode-active');
+    }
+  }
+
+  function executeModeAction(beatIdx) {
+    if (clickMode === 'calibrate') {
+      calibrateDownbeat(beatIdx);
+    } else if (clickMode === 'markStart') {
+      markStartMove(beatIdx);
+    } else if (clickMode === 'markEnd') {
+      markEndMove(beatIdx);
+    }
+    exitMode();
+  }
+
+  // ==================== 第1拍校准 ====================
+
+  /** 自动检测：哪个8拍位置（0-7）能量最强 = 第1拍 */
+  function detectDownbeat(beats, onsetEnv, sr) {
+    if (beats.length < 8) return 0;
+
+    const hopSize = 512;
+    const frameTime = hopSize / sr;
+
+    // 对8个可能的位置，分别累加能量
+    const scores = new Float32Array(8);
+    const counts = new Uint32Array(8);
+
+    beats.forEach((t, i) => {
+      const frameIdx = Math.floor(t / frameTime);
+      const pos = i % 8;
+      if (frameIdx >= 0 && frameIdx < onsetEnv.length) {
+        scores[pos] += onsetEnv[frameIdx];
+        counts[pos]++;
+      }
+    });
+
+    // 找平均能量最高的位置
+    let bestPos = 0;
+    let bestAvg = -Infinity;
+    for (let p = 0; p < 8; p++) {
+      const avg = counts[p] > 0 ? scores[p] / counts[p] : 0;
+      if (avg > bestAvg) {
+        bestAvg = avg;
+        bestPos = p;
+      }
+    }
+
+    // 偏移量 = 把能量最高的位置对齐到位置0
+    return bestPos;
+  }
+
+  /** 手动校准：用户指定 beatIdx 为第1拍 → 调整 offset */
+  function calibrateDownbeat(beatIdx) {
+    downbeatOffset = beatIdx % 8;
+    recomputeGroups();
+    renderAll();
+  }
+
+  // ==================== 动作标记 ====================
+
+  function markStartMove(beatIdx) {
+    moveStartBeatIdx = beatIdx;
+    renderAll();
+  }
+
+  function markEndMove(beatIdx) {
+    moveEndBeatIdx = beatIdx;
+    renderAll();
+  }
+
+  function clearMoves() {
+    moveStartBeatIdx = null;
+    moveEndBeatIdx = null;
+    renderAll();
+  }
+
+  // ==================== 分组重算 ====================
+
+  function recomputeGroups() {
+    if (beats.length === 0) return;
+
+    eightGroups = [];
+    // 按 downbeatOffset 重新切分
+    // 先去掉开头的 offset 个拍点（它们属于不完整的八拍前置部分）
+    const alignedStart = downbeatOffset;
+    const alignedBeats = beats.slice(alignedStart);
+    const groupCount = Math.floor(alignedBeats.length / 8);
+    remainderBeats = beats.length - (groupCount * 8 + alignedStart);
+    if (remainderBeats < 0) remainderBeats = 0;
+
+    for (let g = 0; g < groupCount; g++) {
+      const startIdx = g * 8;
+      eightGroups.push({
+        groupNum: g + 1,
+        beats: alignedBeats.slice(startIdx, startIdx + 8),
+        startTime: alignedBeats[startIdx],
+        endTime: alignedBeats[startIdx + 7],
+      });
+    }
+  }
+
+  // ==================== 渲染 ====================
+
+  function renderResult() {
+    let text = '';
+    if (eightGroups.length > 0) {
+      text += `<span class="beat-eight-count">${eightGroups.length} 个八拍</span>`;
+    }
+    if (remainderBeats > 0) {
+      text += `<span style="color:var(--text-muted);">+ ${remainderBeats} 拍</span>`;
+    }
+    text += `<span class="beat-bpm">BPM ${bpm}</span>`;
+    $beatResult.innerHTML = text;
+  }
+
+  function renderMoveInfo() {
+    if (!$moveInfo) return;
+
+    if (moveStartBeatIdx !== null || moveEndBeatIdx !== null) {
+      let s = '';
+      if (moveStartBeatIdx !== null) {
+        s += beatLabel(moveStartBeatIdx);
+      } else {
+        s += '?';
+      }
+      s += ' → ';
+      if (moveEndBeatIdx !== null) {
+        s += beatLabel(moveEndBeatIdx);
+      } else {
+        s += '?';
+      }
+      $moveInfo.textContent = '动作范围: ' + s;
+      $moveInfo.style.color = '#4caf50';
+    } else {
+      $moveInfo.textContent = '';
+    }
+  }
+
+  /** 把拍点索引转换成人类可读的"第X个八拍第Y拍" */
+  function beatLabel(beatIdx) {
+    if (beatIdx === null || beatIdx === undefined) return '?';
+    const adjustedIdx = beatIdx - downbeatOffset;
+    if (adjustedIdx < 0) {
+      return `开头第${beatIdx + 1}拍`;
+    }
+    const groupNum = Math.floor(adjustedIdx / 8) + 1;
+    const posIn8 = (adjustedIdx % 8) + 1;
+    return `第${groupNum}个八拍第${posIn8}拍`;
+  }
+
+  function renderAll() {
+    renderResult();
+    renderMoveInfo();
+    drawBeatTicks();
+  }
+
+  function drawBeatTicks() {
     const video = Player.getVideo();
-    if (!video || !video.duration || !$beatTimelineInner) return;
+    if (!video || !video.duration) return;
 
-    const rect = $beatTimelineInner.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const percent = Math.max(0, Math.min(1, x / rect.width));
-    const targetTime = percent * video.duration;
+    const duration = video.duration;
+    const inner = $beatTimelineInner;
 
-    video.currentTime = targetTime;
+    // 清除旧标记（保留 playhead 和 move-markers）
+    inner.querySelectorAll('.beat-tick, .move-marker').forEach(el => el.remove());
+
+    // 画拍点竖线
+    beats.forEach((t, i) => {
+      const leftPercent = (t / duration) * 100;
+      // 基于 downbeatOffset 重新计算在八拍中的位置
+      const adjustedIdx = i - downbeatOffset;
+      let positionIn8;
+      if (adjustedIdx >= 0) {
+        positionIn8 = (adjustedIdx % 8) + 1;
+      } else {
+        // 开头的零散拍（在第一个完整八拍之前）
+        positionIn8 = ((i % 8) + 1);
+      }
+
+      const tick = document.createElement('div');
+      tick.className = `beat-tick beat-${positionIn8}`;
+      tick.style.left = leftPercent + '%';
+      tick.dataset.beatIdx = i;
+      tick.title = beatLabel(i) + ` @ ${Player.formatTime(t)}`;
+      inner.appendChild(tick);
+    });
+
+    // 画动作标记旗
+    if (moveStartBeatIdx !== null && moveStartBeatIdx < beats.length) {
+      const pct = (beats[moveStartBeatIdx] / duration) * 100;
+      const flag = document.createElement('div');
+      flag.className = 'move-marker move-marker-start';
+      flag.style.left = pct + '%';
+      flag.title = '起始动作: ' + beatLabel(moveStartBeatIdx);
+      inner.appendChild(flag);
+    }
+
+    if (moveEndBeatIdx !== null && moveEndBeatIdx < beats.length) {
+      const pct = (beats[moveEndBeatIdx] / duration) * 100;
+      const flag = document.createElement('div');
+      flag.className = 'move-marker move-marker-end';
+      flag.style.left = pct + '%';
+      flag.title = '结束动作: ' + beatLabel(moveEndBeatIdx);
+      inner.appendChild(flag);
+    }
+
+    $beatTimelineInner.style.display = 'block';
     updatePlayhead();
   }
 
-  // ==================== 视频切换 ====================
+  /** 同步播放指针 */
+  function updatePlayhead() {
+    if (!$beatPlayhead || !$beatTimelineInner || $beatTimelineInner.style.display === 'none') return;
+    if (isDragging) return;
+    const video = Player.getVideo();
+    if (!video || !video.duration) return;
+    const percent = (video.currentTime / video.duration) * 100;
+    $beatPlayhead.style.left = percent + '%';
+  }
+
+  // ==================== 视频切换 / 分析 ====================
 
   let currentVideoFile = null;
   function setVideoFile(file) {
     currentVideoFile = file;
     bpm = null;
     beats = [];
+    onsetEnvelope = null;
+    downbeatOffset = 0;
     eightGroups = [];
     remainderBeats = 0;
-    audioBuffer = null;
+    moveStartBeatIdx = null;
+    moveEndBeatIdx = null;
+    exitMode();
     $beatResult.innerHTML = '';
-    $beatTimelineInner.querySelectorAll('.beat-tick').forEach(el => el.remove());
+    if ($moveInfo) $moveInfo.textContent = '';
+    $beatTimelineInner.querySelectorAll('.beat-tick, .move-marker').forEach(el => el.remove());
     $beatTimelineInner.style.display = 'none';
     if ($btnAnalyze) $btnAnalyze.disabled = false;
   }
-
-  // ==================== 主流程：分析 ====================
 
   async function analyze() {
     if (!currentVideoFile) {
@@ -123,15 +400,17 @@ const BeatDetector = (() => {
       audioCtx.close();
 
       const channelData = audioBuffer.getChannelData(0);
-      const onsetEnv = computeOnsetEnvelope(channelData, sampleRate);
-      bpm = estimateBPM(onsetEnv, sampleRate);
+      onsetEnvelope = computeOnsetEnvelope(channelData, sampleRate);
+      bpm = estimateBPM(onsetEnvelope, sampleRate);
+      beats = findBeatsGrid(onsetEnvelope, bpm, sampleRate);
 
-      // ★ 网格法：均匀节拍
-      beats = findBeatsGrid(onsetEnv, bpm, sampleRate);
+      // ★ 自动检测第1拍
+      downbeatOffset = detectDownbeat(beats, onsetEnvelope, sampleRate);
+      moveStartBeatIdx = null;
+      moveEndBeatIdx = null;
 
-      computeEightGroups();
-      renderResult();
-      drawBeatTicks();
+      recomputeGroups();
+      renderAll();
     } catch (err) {
       console.error('节拍分析失败:', err);
       $beatResult.innerHTML = '<span style="color:#e94560;">❌ 分析失败：' + err.message + '</span>';
@@ -141,98 +420,26 @@ const BeatDetector = (() => {
     }
   }
 
-  // ==================== 八拍分组 ====================
+  // ==================== 交互工具 ====================
 
-  function computeEightGroups() {
-    eightGroups = [];
-    const groupCount = Math.floor(beats.length / 8);
-    remainderBeats = beats.length % 8;
-
-    for (let g = 0; g < groupCount; g++) {
-      const startIdx = g * 8;
-      eightGroups.push({
-        groupNum: g + 1,
-        startBeat: g + 1,
-        beats: beats.slice(startIdx, startIdx + 8),
-        startTime: beats[startIdx],
-        endTime: beats[startIdx + 7],
-      });
-    }
-  }
-
-  // ==================== 渲染 ====================
-
-  function renderResult() {
-    let text = '';
-    if (eightGroups.length > 0) {
-      text += `<span class="beat-eight-count">${eightGroups.length} 个八拍</span>`;
-    }
-    if (remainderBeats > 0) {
-      text += `<span style="color:#f0a500;">+ ${remainderBeats} 拍</span>`;
-    }
-    text += `<span class="beat-bpm">BPM ${bpm}</span>`;
-    text += `<span style="color:var(--text-muted);font-size:12px;">共 ${beats.length} 拍</span>`;
-    $beatResult.innerHTML = text;
-  }
-
-  function drawBeatTicks() {
+  function seekFromEvent(e) {
     const video = Player.getVideo();
-    if (!video || !video.duration) return;
-
-    const duration = video.duration;
-    const inner = $beatTimelineInner;
-
-    inner.querySelectorAll('.beat-tick').forEach(el => el.remove());
-
-    beats.forEach((t, i) => {
-      const leftPercent = (t / duration) * 100;
-      const positionIn8 = (i % 8) + 1;
-
-      const tick = document.createElement('div');
-      tick.className = `beat-tick beat-${positionIn8}`;
-      tick.style.left = leftPercent + '%';
-      tick.title = `第${Math.floor(i / 8) + 1}个八拍 · ${positionIn8} @ ${Player.formatTime(t)}`;
-      inner.appendChild(tick);
-    });
-
-    $beatTimelineInner.style.display = 'block';
+    if (!video || !video.duration || !$beatTimelineInner) return;
+    const rect = $beatTimelineInner.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const percent = Math.max(0, Math.min(1, x / rect.width));
+    video.currentTime = percent * video.duration;
     updatePlayhead();
   }
 
-  /** 同步播放指针 */
-  function updatePlayhead() {
-    if (!$beatPlayhead || !$beatTimelineInner || $beatTimelineInner.style.display === 'none') return;
-    if (isDragging) return; // 拖拽中不覆盖位置
-    const video = Player.getVideo();
-    if (!video || !video.duration) return;
-    const percent = (video.currentTime / video.duration) * 100;
-    $beatPlayhead.style.left = percent + '%';
-  }
+  // ==================== 算法 ====================
 
-  // ==================== 核心算法：网格法找拍 ====================
-
-  /**
-   * ★ 网格法节拍追踪
-   *
-   * 原理：
-   *   1. 算出每拍的帧间隔（从 BPM 反推）
-   *   2. 在一个拍子周期内，逐个尝试"起始偏移"（0, 1, 2, ... periodFrames）
-   *   3. 每个偏移：把网格铺满整个音频，累加所有网格点上的能量
-   *   4. 选能量总和最高的偏移作为"最佳相位"
-   *   5. 从最佳相位开始，按固定间隔输出拍点
-   *   6. 每个拍点在 ±15% 范围内微调到局部峰值（但不影响后续拍点）
-   *
-   * 这样保证了：所有拍点间距 = 一个拍子周期（均匀的），
-   * 同时每个拍点又能稍微贴近实际的鼓点位置。
-   */
   function findBeatsGrid(onsetEnv, bpm, sr) {
     const hopSize = 512;
     const frameTime = hopSize / sr;
-    const periodFrames = (60 / bpm) / frameTime; // 每拍对应多少帧
+    const periodFrames = (60 / bpm) / frameTime;
+    if (periodFrames < 2) return [];
 
-    if (periodFrames < 2) return []; // 安全保护
-
-    // 步骤1：遍历所有可能的相位偏移，找到最佳的那个
     const maxPhase = Math.floor(periodFrames);
     let bestPhase = 0;
     let bestScore = -Infinity;
@@ -242,71 +449,37 @@ const BeatDetector = (() => {
       let count = 0;
       for (let pos = phase; pos < onsetEnv.length; pos += periodFrames) {
         const idx = Math.floor(pos);
-        if (idx < onsetEnv.length) {
-          score += onsetEnv[idx];
-          count++;
-        }
+        if (idx < onsetEnv.length) { score += onsetEnv[idx]; count++; }
       }
-      // 用平均分（避免拍数不同影响比较）
       const avgScore = count > 0 ? score / count : 0;
-      if (avgScore > bestScore) {
-        bestScore = avgScore;
-        bestPhase = phase;
-      }
+      if (avgScore > bestScore) { bestScore = avgScore; bestPhase = phase; }
     }
 
-    // 步骤2：从最佳相位开始，按固定间隔生成拍点
     const beatFrames = [];
     for (let pos = bestPhase; pos < onsetEnv.length; pos += periodFrames) {
-      // 微小局部精调（±15% 范围内找局部最高能量点）
-      const refined = refineLocal(onsetEnv, pos, periodFrames);
-      beatFrames.push(refined);
+      beatFrames.push(refineLocal(onsetEnv, pos, periodFrames));
     }
 
-    // 步骤3：帧索引 → 秒
     const beatTimes = beatFrames.map(idx => idx * frameTime);
-
-    // 步骤4：去极端近的重复
     const deduped = [beatTimes[0]];
     for (let i = 1; i < beatTimes.length; i++) {
       if (beatTimes[i] - deduped[deduped.length - 1] > 0.12) {
         deduped.push(beatTimes[i]);
       }
     }
-
     return deduped;
   }
 
-  /**
-   * 在目标位置 ±15% 范围内找局部能量峰值
-   * 注意：返回的索引不会用于计算下一个拍点——所以微调不会累积误差
-   */
   function refineLocal(onsetEnv, targetIdx, periodFrames) {
     const radius = Math.floor(periodFrames * 0.15);
     const start = Math.max(0, Math.floor(targetIdx - radius));
     const end = Math.min(onsetEnv.length - 1, Math.ceil(targetIdx + radius));
-
     let bestIdx = Math.floor(targetIdx);
     let bestVal = onsetEnv[bestIdx] || 0;
-
     for (let i = start; i <= end; i++) {
-      if (onsetEnv[i] > bestVal) {
-        bestVal = onsetEnv[i];
-        bestIdx = i;
-      }
+      if (onsetEnv[i] > bestVal) { bestVal = onsetEnv[i]; bestIdx = i; }
     }
     return bestIdx;
-  }
-
-  // ==================== 基础工具函数 ====================
-
-  function readFileAsArrayBuffer(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(new Error('文件读取失败'));
-      reader.readAsArrayBuffer(file);
-    });
   }
 
   function computeOnsetEnvelope(channelData, sr) {
@@ -314,16 +487,12 @@ const BeatDetector = (() => {
     const hopSize = 512;
     const numFrames = Math.floor((channelData.length - frameSize) / hopSize);
     const energies = new Float32Array(numFrames);
-
     for (let i = 0; i < numFrames; i++) {
       const offset = i * hopSize;
       let sum = 0;
-      for (let j = 0; j < frameSize; j++) {
-        sum += channelData[offset + j] * channelData[offset + j];
-      }
+      for (let j = 0; j < frameSize; j++) sum += channelData[offset + j] * channelData[offset + j];
       energies[i] = Math.sqrt(sum / frameSize);
     }
-
     const onsetEnv = new Float32Array(numFrames);
     for (let i = 1; i < numFrames; i++) {
       const diff = energies[i] - energies[i - 1];
@@ -338,25 +507,27 @@ const BeatDetector = (() => {
     const minLag = Math.floor(0.3 / frameTime);
     const maxLag = Math.floor(1.0 / frameTime);
     const len = onsetEnv.length;
-
     const correlation = new Float32Array(maxLag - minLag + 1);
     for (let lag = minLag; lag <= maxLag; lag++) {
       let sum = 0;
-      for (let i = 0; i < len - lag; i++) {
-        sum += onsetEnv[i] * onsetEnv[i + lag];
-      }
+      for (let i = 0; i < len - lag; i++) sum += onsetEnv[i] * onsetEnv[i + lag];
       correlation[lag - minLag] = sum;
     }
-
-    let bestIdx = 0;
-    let bestVal = -Infinity;
+    let bestIdx = 0, bestVal = -Infinity;
     for (let i = 0; i < correlation.length; i++) {
       if (correlation[i] > bestVal) { bestVal = correlation[i]; bestIdx = i; }
     }
-
     const bestLag = minLag + bestIdx;
-    const beatPeriodSec = bestLag * frameTime;
-    return Math.round(60 / beatPeriodSec);
+    return Math.round(60 / (bestLag * frameTime));
+  }
+
+  function readFileAsArrayBuffer(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('文件读取失败'));
+      reader.readAsArrayBuffer(file);
+    });
   }
 
   // ---- 公开 API ----
@@ -367,8 +538,11 @@ const BeatDetector = (() => {
     updatePlayhead,
     getBPM: () => bpm,
     getBeats: () => beats,
+    getDownbeatOffset: () => downbeatOffset,
     getEightGroups: () => eightGroups,
     getRemainderBeats: () => remainderBeats,
+    getMoveStartIdx: () => moveStartBeatIdx,
+    getMoveEndIdx: () => moveEndBeatIdx,
     getAudioBuffer: () => audioBuffer,
     getSampleRate: () => sampleRate,
   };

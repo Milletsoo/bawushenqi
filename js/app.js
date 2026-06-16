@@ -25,6 +25,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const $beatTimeline       = document.getElementById('beatTimeline');
   const $beatTimelineInner  = document.getElementById('beatTimelineInner');
   const $beatPlayhead       = document.getElementById('beatPlayhead');
+  const $btnCalibrate       = document.getElementById('btnCalibrate');
+  const $btnMarkStart       = document.getElementById('btnMarkStart');
+  const $btnMarkEnd         = document.getElementById('btnMarkEnd');
+  const $btnClearMoves      = document.getElementById('btnClearMoves');
+  const $moveInfo           = document.getElementById('moveInfo');
 
   // ---- 初始化 Player 模块 ----
   Player.init({
@@ -43,6 +48,11 @@ document.addEventListener('DOMContentLoaded', () => {
     beatTimeline:       $beatTimeline,
     beatTimelineInner:  $beatTimelineInner,
     beatPlayhead:       $beatPlayhead,
+    btnCalibrate:       $btnCalibrate,
+    btnMarkStart:       $btnMarkStart,
+    btnMarkEnd:         $btnMarkEnd,
+    btnClearMoves:      $btnClearMoves,
+    moveInfo:           $moveInfo,
   });
 
   // ---- 支持的文件类型 ----
