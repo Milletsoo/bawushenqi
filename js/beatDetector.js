@@ -393,18 +393,22 @@ const BeatDetector = (() => {
     $beatResult.innerHTML = '<span style="color:#f0a500;">⏳ 正在提取音频并分析节拍…</span>';
 
     try {
-      const arrayBuffer = await readFileAsArrayBuffer(currentVideoFile);
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-      sampleRate = audioBuffer.sampleRate;
-      audioCtx.close();
+      // 方案1：直接解码（桌面端 Chrome/Edge 支持从视频容器提取音频）
+      try {
+        audioBuffer = await decodeAudioDirect(currentVideoFile);
+      } catch (err1) {
+        console.warn('直接解码失败（可能是移动端浏览器），启用备用方案:', err1.message);
+        $beatResult.innerHTML = '<span style="color:#f0a500;">⏳ 正在用备用方案提取音频（需播放一遍视频）…</span>';
+        // 方案2：通过视频播放提取音频（兼容所有移动端浏览器）
+        audioBuffer = await decodeAudioViaPlayback(currentVideoFile);
+      }
 
+      sampleRate = audioBuffer.sampleRate;
       const channelData = audioBuffer.getChannelData(0);
       onsetEnvelope = computeOnsetEnvelope(channelData, sampleRate);
       bpm = estimateBPM(onsetEnvelope, sampleRate);
       beats = findBeatsGrid(onsetEnvelope, bpm, sampleRate);
 
-      // ★ 自动检测第1拍
       downbeatOffset = detectDownbeat(beats, onsetEnvelope, sampleRate);
       moveStartBeatIdx = null;
       moveEndBeatIdx = null;
@@ -519,6 +523,140 @@ const BeatDetector = (() => {
     }
     const bestLag = minLag + bestIdx;
     return Math.round(60 / (bestLag * frameTime));
+  }
+
+  // ==================== 音频提取（双方案） ====================
+
+  /**
+   * 方案1：直接解码（桌面端专长）
+   * Chrome/Edge 能智能从视频容器中提取音频轨道
+   */
+  async function decodeAudioDirect(file) {
+    const arrayBuffer = await readFileAsArrayBuffer(file);
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    // iOS Safari 的 AudioContext 可能处于 suspended 状态，需要手动唤醒
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+    try {
+      const buffer = await audioCtx.decodeAudioData(arrayBuffer);
+      audioCtx.close();
+      return buffer;
+    } catch (e) {
+      audioCtx.close();
+      throw e;
+    }
+  }
+
+  /**
+   * 方案2：通过播放视频提取音频（移动端兼容）
+   *
+   * 原理：移动端浏览器（iOS Safari/Android Chrome）不能直接从视频文件
+   * 解码音频，但可以通过 <video> 播放时捕获音频输出。
+   *
+   * 做法：
+   *   1. 创建隐藏的 video 元素加载同一视频
+   *   2. 用 Web Audio API 连接 video 的音频输出
+   *   3. 以 4 倍速静音播放，用 ScriptProcessor 抓取所有音频采样
+   *   4. 播放完毕 → 把所有采样拼成 AudioBuffer
+   */
+  async function decodeAudioViaPlayback(file) {
+    // 创建隐藏视频元素（不影响主播放器）
+    const video = document.createElement('video');
+    video.src = URL.createObjectURL(file);
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.style.position = 'fixed';
+    video.style.top = '-9999px';
+    video.style.left = '-9999px';
+    video.style.width = '1px';
+    video.style.height = '1px';
+    video.style.opacity = '0';
+    video.style.pointerEvents = 'none';
+    document.body.appendChild(video);
+
+    try {
+      // 等待视频元数据就绪
+      await new Promise((resolve, reject) => {
+        video.addEventListener('loadedmetadata', resolve, { once: true });
+        video.addEventListener('error', () => reject(new Error('视频无法加载')), { once: true });
+        // 超时保护（30秒）
+        setTimeout(() => reject(new Error('视频加载超时')), 30000);
+      });
+
+      const duration = video.duration;
+      if (!duration || duration <= 0) {
+        throw new Error('无法获取视频时长');
+      }
+
+      // 创建音频上下文
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+
+      // 从视频元素获取音频源
+      const source = audioCtx.createMediaElementSource(video);
+
+      // ScriptProcessor 用于捕获音频采样
+      const bufferSize = 4096;
+      const capturedChunks = [];
+
+      const processor = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+      processor.onaudioprocess = (e) => {
+        capturedChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      };
+
+      // 连接：source → processor → destination（必须连 destination 才能触发处理）
+      source.connect(processor);
+      processor.connect(audioCtx.destination);
+
+      // 4 倍速静音播放以加快提取
+      video.playbackRate = 4;
+
+      // 开始播放
+      await video.play();
+
+      // 等待播放结束
+      await new Promise((resolve, reject) => {
+        video.addEventListener('ended', resolve, { once: true });
+        video.addEventListener('error', () => reject(new Error('播放出错')), { once: true });
+        // 超时保护：实际时长 / 播放倍速 + 10秒余量
+        const timeoutMs = Math.ceil((duration / video.playbackRate) * 1000) + 15000;
+        setTimeout(() => resolve(), timeoutMs);
+      });
+
+      // 合并所有采样块
+      const totalLen = capturedChunks.reduce((s, a) => s + a.length, 0);
+      if (totalLen === 0) {
+        throw new Error('未能捕获到音频数据（视频可能没有音轨）');
+      }
+
+      const combined = new Float32Array(totalLen);
+      let offset = 0;
+      for (const chunk of capturedChunks) {
+        combined.set(chunk, offset);
+        offset += chunk.length;
+      }
+
+      // 构造 AudioBuffer
+      const audioBuffer = audioCtx.createBuffer(1, combined.length, audioCtx.sampleRate);
+      audioBuffer.getChannelData(0).set(combined);
+
+      // 清理
+      source.disconnect();
+      processor.disconnect();
+      audioCtx.close();
+
+      return audioBuffer;
+    } finally {
+      // 确保隐藏视频元素被移除
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      if (video.parentNode) video.parentNode.removeChild(video);
+    }
   }
 
   function readFileAsArrayBuffer(file) {
