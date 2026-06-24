@@ -551,38 +551,40 @@ const BeatDetector = (() => {
   /**
    * 方案2：通过播放视频提取音频（移动端兼容）
    *
-   * 原理：移动端浏览器（iOS Safari/Android Chrome）不能直接从视频文件
-   * 解码音频，但可以通过 <video> 播放时捕获音频输出。
+   * 原理：移动端浏览器不能直接从视频文件解码音频，
+   * 但可以通过 <video> 播放时捕获音频输出。
    *
-   * 做法：
-   *   1. 创建隐藏的 video 元素加载同一视频
-   *   2. 用 Web Audio API 连接 video 的音频输出
-   *   3. 以 4 倍速静音播放，用 ScriptProcessor 抓取所有音频采样
-   *   4. 播放完毕 → 把所有采样拼成 AudioBuffer
+   * 关键：视频元素不能完全隐藏（手机会暂停隐藏视频的播放），
+   * 改为放在可视区域内极小的位置。
    */
   async function decodeAudioViaPlayback(file) {
-    // 创建隐藏视频元素（不影响主播放器）
+    // 创建极小的可见视频元素（不能 offscreen，手机端会暂停）
     const video = document.createElement('video');
     video.src = URL.createObjectURL(file);
     video.muted = true;
     video.playsInline = true;
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', '');
     video.preload = 'auto';
-    video.style.position = 'fixed';
-    video.style.top = '-9999px';
-    video.style.left = '-9999px';
-    video.style.width = '1px';
-    video.style.height = '1px';
-    video.style.opacity = '0';
-    video.style.pointerEvents = 'none';
+    video.style.cssText = `
+      position: fixed; top: 0; left: 0;
+      width: 2px; height: 2px;
+      opacity: 0.01; z-index: -1;
+      pointer-events: none;
+    `;
     document.body.appendChild(video);
 
     try {
       // 等待视频元数据就绪
       await new Promise((resolve, reject) => {
-        video.addEventListener('loadedmetadata', resolve, { once: true });
-        video.addEventListener('error', () => reject(new Error('视频无法加载')), { once: true });
-        // 超时保护（30秒）
-        setTimeout(() => reject(new Error('视频加载超时')), 30000);
+        const onMeta = () => { cleanup(); resolve(); };
+        const onErr = () => { cleanup(); reject(new Error('视频无法加载')); };
+        const cleanup = () => {
+          video.removeEventListener('loadedmetadata', onMeta);
+          video.removeEventListener('error', onErr);
+        };
+        video.addEventListener('loadedmetadata', onMeta, { once: true });
+        video.addEventListener('error', onErr, { once: true });
       });
 
       const duration = video.duration;
@@ -596,38 +598,61 @@ const BeatDetector = (() => {
         await audioCtx.resume();
       }
 
-      // 从视频元素获取音频源
       const source = audioCtx.createMediaElementSource(video);
-
-      // ScriptProcessor 用于捕获音频采样
-      const bufferSize = 4096;
       const capturedChunks = [];
 
-      const processor = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       processor.onaudioprocess = (e) => {
         capturedChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
       };
 
-      // 连接：source → processor → destination（必须连 destination 才能触发处理）
       source.connect(processor);
       processor.connect(audioCtx.destination);
 
-      // 4 倍速静音播放以加快提取
-      video.playbackRate = 4;
+      // 2 倍速（手机端 4x 可能不稳定）
+      video.playbackRate = 2;
 
       // 开始播放
       await video.play();
 
+      // 监控播放进度，防止手机端静默暂停
+      let lastTime = 0;
+      let stallCount = 0;
+      const progressTimer = setInterval(() => {
+        if (video.paused && !video.ended && video.currentTime < duration - 0.5) {
+          stallCount++;
+          console.warn('视频被暂停，尝试恢复 (第' + stallCount + '次)');
+          video.play().catch(() => {});
+        }
+        // 检测是否卡在同一位置
+        if (Math.abs(video.currentTime - lastTime) < 0.01 && !video.paused) {
+          stallCount++;
+          if (stallCount > 10) {
+            console.warn('视频可能卡住，强制继续');
+            video.currentTime = Math.min(video.currentTime + 2, duration - 1);
+            stallCount = 0;
+          }
+        } else {
+          stallCount = Math.max(0, stallCount - 1);
+        }
+        lastTime = video.currentTime;
+      }, 1000);
+
       // 等待播放结束
-      await new Promise((resolve, reject) => {
-        video.addEventListener('ended', resolve, { once: true });
-        video.addEventListener('error', () => reject(new Error('播放出错')), { once: true });
-        // 超时保护：实际时长 / 播放倍速 + 10秒余量
-        const timeoutMs = Math.ceil((duration / video.playbackRate) * 1000) + 15000;
-        setTimeout(() => resolve(), timeoutMs);
+      await new Promise((resolve) => {
+        const onEnded = () => { video.removeEventListener('ended', onEnded); resolve(); };
+        video.addEventListener('ended', onEnded);
+        // 超时保护：实际时长/倍速 + 30秒
+        const timeoutMs = Math.ceil((duration / video.playbackRate) * 1000) + 30000;
+        setTimeout(() => {
+          video.removeEventListener('ended', onEnded);
+          resolve();
+        }, timeoutMs);
       });
 
-      // 合并所有采样块
+      clearInterval(progressTimer);
+
+      // 合并采样
       const totalLen = capturedChunks.reduce((s, a) => s + a.length, 0);
       if (totalLen === 0) {
         throw new Error('未能捕获到音频数据（视频可能没有音轨）');
@@ -640,18 +665,15 @@ const BeatDetector = (() => {
         offset += chunk.length;
       }
 
-      // 构造 AudioBuffer
       const audioBuffer = audioCtx.createBuffer(1, combined.length, audioCtx.sampleRate);
       audioBuffer.getChannelData(0).set(combined);
 
-      // 清理
       source.disconnect();
       processor.disconnect();
       audioCtx.close();
 
       return audioBuffer;
     } finally {
-      // 确保隐藏视频元素被移除
       video.pause();
       video.removeAttribute('src');
       video.load();
